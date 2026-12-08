@@ -944,6 +944,10 @@ class Chat extends Component
     {
         abort_unless($this->authParticipant !== null, 403, __('wirechat::chat.message_request.messages.accept_required'));
 
+        if ($this->conversation->isPrivate() && $this->receiver instanceof Model) {
+            abort_unless($this->canSendMessage(), 403, 'You are not allowed to send messages to this user.');
+        }
+
         // sleep(2);
 
         // rate limit
