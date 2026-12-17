@@ -12,7 +12,10 @@
                     minute: '2-digit',
                     hourCycle: 'h23',
                 });
-                const localDateFormatter = new Intl.DateTimeFormat('en-CA', {
+                // Date.UTC needs Gregorian years and digits JavaScript can read. Keep these options off the formatters used for display.
+                const localDateFormatter = new Intl.DateTimeFormat(locale, {
+                    calendar: 'gregory',
+                    numberingSystem: 'latn',
                     timeZone,
                     year: 'numeric',
                     month: '2-digit',
@@ -28,40 +31,40 @@
                     month: '2-digit',
                     year: 'numeric',
                 });
-                const localDateKey = (date) => {
-                    const parts = Object.fromEntries(localDateFormatter.formatToParts(date).map(({ type, value }) => [type, value]));
-                    return `${parts.year}-${parts.month}-${parts.day}`;
+                const localCalendarDayNumber = (date) => {
+                    const parts = Object.fromEntries(
+                        localDateFormatter.formatToParts(date).map(({ type, value }) => [type, value]),
+                    );
+
+                    // Use local Gregorian parts as a UTC day number. DST days can be 23 or 25 hours.
+                    return Date.UTC(
+                        Number(parts.year),
+                        Number(parts.month) - 1,
+                        Number(parts.day),
+                    ) / 86400000;
                 };
-                // Compare local calendar dates as UTC day numbers so DST days stay one calendar day.
-                const dayNumber = (key) => {
-                    const [year, month, day] = key.split('-').map(Number);
-                    return Date.UTC(year, month - 1, day) / 86400000;
-                };
-                const timestamps = [...container.querySelectorAll('[data-wirechat-timestamp]')];
                 const separators = [...container.querySelectorAll('[data-wirechat-local-date-separator]')];
-                const dates = separators.map((separator) => {
-                    const date = new Date(separator.dataset.wirechatLocalDate);
-                    return { date, key: localDateKey(date) };
+                const dates = separators.map((element) => {
+                    const date = new Date(element.dataset.wirechatLocalDate);
+                    return { element, date, dayNumber: localCalendarDayNumber(date) };
                 });
+                const timestampUpdates = [...container.querySelectorAll('[data-wirechat-timestamp]')].map((element) => ({
+                    element,
+                    formattedTime: timeFormatter.format(new Date(element.dataset.wirechatTimestamp)),
+                }));
 
-                if (dates.some(({ date }) => Number.isNaN(date.getTime()))) return false;
+                const todayDayNumber = localCalendarDayNumber(new Date());
+                let previousDayNumber = null;
 
-                for (const timestamp of timestamps) {
-                    const date = new Date(timestamp.dataset.wirechatTimestamp);
-                    if (Number.isNaN(date.getTime())) return false;
-
-                    const formattedTime = timeFormatter.format(date);
-                    if (timestamp.textContent !== formattedTime) timestamp.textContent = formattedTime;
+                // The observer also sees our edits. Skip unchanged text to avoid an endless update loop.
+                for (const { element, formattedTime } of timestampUpdates) {
+                    if (element.textContent !== formattedTime) element.textContent = formattedTime;
                 }
 
-                const todayKey = localDateKey(new Date());
-                let previousKey = null;
-
-                dates.forEach(({ date, key }, index) => {
-                    const separator = separators[index];
-                    const isNewLocalDay = key !== previousKey;
-                    const daysAgo = dayNumber(todayKey) - dayNumber(key);
-                    separator.style.display = isNewLocalDay ? 'flex' : 'none';
+                for (const { element, date, dayNumber } of dates) {
+                    const isNewLocalDay = dayNumber !== previousDayNumber;
+                    const daysAgo = todayDayNumber - dayNumber;
+                    element.style.display = isNewLocalDay ? 'flex' : 'none';
 
                     if (isNewLocalDay) {
                         let label = container.dataset.messageToday;
@@ -74,11 +77,11 @@
                                 : olderDateFormatter.format(date);
                         }
 
-                        if (separator.textContent !== label) separator.textContent = label;
+                        if (element.textContent !== label) element.textContent = label;
                     }
 
-                    previousKey = key;
-                });
+                    previousDayNumber = dayNumber;
+                }
 
                 return true;
             } catch (error) {

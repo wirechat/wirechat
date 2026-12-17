@@ -366,6 +366,7 @@
                     // Get the next message
                     $nextMessage = $key < $messageGroup->count() - 1 ? $messageGroup->get($key + 1) : null;
                 @endphp
+                {{-- One stable separator per message lets local dates split or merge around UTC midnight during Livewire morphs. --}}
                 <div
                     wire:key="date-{{ $message->id }}"
                     dusk="message-date-separator"

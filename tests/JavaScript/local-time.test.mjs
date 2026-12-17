@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../../resources/views/livewire/chat/partials/localize-times-js.blade.php', import.meta.url), 'utf8');
 
-function renderInBrowserTimeZone({ timeZone, now, timestamps, lang = 'de' }) {
+function renderInBrowserTimeZone({ timeZone = 'Europe/Berlin', now = '2026-01-15T12:00:00Z', timestamps, lang = 'de', hasIntl = true }) {
     const fixedNow = Date.parse(now);
     class FixedDate extends Date {
         constructor(...args) {
@@ -25,7 +25,7 @@ function renderInBrowserTimeZone({ timeZone, now, timestamps, lang = 'de' }) {
         return new Intl.DateTimeFormat(locale, options);
     }
 
-    const browserIntl = { DateTimeFormat: BrowserDateTimeFormat };
+    const browserIntl = hasIntl ? { DateTimeFormat: BrowserDateTimeFormat } : {};
     const window = { Intl: browserIntl };
     const makeTextElement = (dataset, textContent, style = {}) => ({
         dataset,
@@ -124,6 +124,35 @@ test('uses today, yesterday, weekday, and older-date labels from local calendar 
     assert.deepEqual(result.labels, ['Heute', 'Gestern', 'Samstag', '01.01.2026']);
 });
 
+test('keeps Arabic visible digits while internal day grouping uses Latin digits', () => {
+    const result = renderInBrowserTimeZone({
+        lang: 'ar-EG-u-nu-arab',
+        now: '2026-01-15T12:00:00Z',
+        timestamps: [
+            '2026-01-15T12:00:00Z',
+            '2026-01-14T12:00:00Z',
+            '2026-01-01T12:00:00Z',
+        ],
+    });
+
+    // Without Latin digits for internal parts, Number(year) becomes NaN and Today/Yesterday grouping breaks.
+    assert.deepEqual(result.labels.slice(0, 2), ['Heute', 'Gestern']);
+    assert.match(result.times[0], /[٠-٩]/);
+    assert.match(result.labels[2], /[٠-٩]/);
+});
+
+test('uses Gregorian day numbering for locales with Buddhist calendars at leap day', () => {
+    const result = renderInBrowserTimeZone({
+        timeZone: 'Asia/Bangkok',
+        lang: 'th-TH',
+        now: '2024-03-01T12:00:00Z',
+        timestamps: ['2024-02-29T12:00:00Z', '2024-03-01T12:00:00Z'],
+    });
+
+    assert.deepEqual(result.displays, ['flex', 'flex']);
+    assert.deepEqual(result.labels, ['Gestern', 'Heute']);
+});
+
 test('formats the daylight-saving transition without a duplicate local-day separator', () => {
     const result = renderInBrowserTimeZone({
         timeZone: 'Europe/Berlin',
@@ -150,24 +179,22 @@ test('reapplies server-rendered fallback text after a Livewire morph changes it'
     assert.equal(result.separatorNodes[0].textContent, 'Heute');
 });
 
-test('keeps server-rendered content when the browser has no Intl support', () => {
+test('keeps all server-rendered content when a timestamp is invalid', () => {
     const result = renderInBrowserTimeZone({
-        timeZone: 'Europe/Berlin',
-        now: '2026-01-15T12:00:00Z',
-        timestamps: ['2026-01-15T12:00:00Z'],
+        timestamps: ['2026-01-15T12:00:00Z', 'not-an-ISO-timestamp'],
     });
 
-    result.timestampNodes[0].textContent = '12:00';
-    result.separatorNodes[0].textContent = 'Server date';
-    const context = vm.createContext({
-        Date,
-        Intl: {},
-        document: { documentElement: { lang: 'de' } },
-        window: { Intl: {} },
-    });
-    const localize = vm.runInContext(`(function () {${source}\n})`, context);
+    assert.equal(result.succeeded, false);
+    assert.deepEqual(result.times, ['12:00', '12:00']);
+    assert.deepEqual(result.labels, ['Server date', 'Server date']);
+    assert.deepEqual(result.displays, ['flex', 'flex']);
+});
 
-    assert.equal(localize.call({ el: result.container }), false);
-    assert.equal(result.timestampNodes[0].textContent, '12:00');
-    assert.equal(result.separatorNodes[0].textContent, 'Server date');
+test('keeps server-rendered content when the browser has no Intl support', () => {
+    const result = renderInBrowserTimeZone({ hasIntl: false, timestamps: ['2026-01-15T12:00:00Z'] });
+
+    assert.equal(result.succeeded, false);
+    assert.deepEqual(result.times, ['12:00']);
+    assert.deepEqual(result.labels, ['Server date']);
+    assert.deepEqual(result.displays, ['flex']);
 });
