@@ -241,6 +241,27 @@
             this.lastScrollTop = this.el.scrollTop;
         },
 
+        localTimeObserver: null,
+        localTimeUpdateScheduled: false,
+
+        queueLocalTimeUpdate() {
+            if (this.localTimeUpdateScheduled) return;
+
+            this.localTimeUpdateScheduled = true;
+            requestAnimationFrame(() => {
+                this.localTimeUpdateScheduled = false;
+                this.localizeChatTimes();
+            });
+        },
+
+        localizeChatTimes() {
+            @include('wirechat::livewire.chat.partials.localize-times-js')
+        },
+
+        destroy() {
+            this.localTimeObserver?.disconnect();
+        },
+
         onScroll() {
             const c = this.el;
             if (!c) return;
@@ -263,6 +284,12 @@
         x-init="
         el = $el;
         lastScrollTop = el.scrollTop;
+        localizeChatTimes();
+        if ('MutationObserver' in window) {
+            // Livewire morphs can insert messages or update existing timestamp text nodes.
+            localTimeObserver = new MutationObserver(() => queueLocalTimeUpdate());
+            localTimeObserver.observe(el, { childList: true, characterData: true, subtree: true });
+        }
 
         setTimeout(() => {
             requestAnimationFrame(() => {
@@ -290,6 +317,8 @@
     x-cloak
     x-bind:class="{'opacity-0 pointer-events-none': initializing}"
      class='flex flex-col h-full scrollbar-thumb-zinc-400/70 dark:scrollbar-thumb-zinc-700 scrollbar-track-transparent transition-opacity duration-150 relative gap-2 gap-y-4 p-4 md:p-5 lg:p-8 grow overscroll-contain overflow-x-hidden w-full my-auto'
+    data-message-today="{{ __('wirechat::chat.message_groups.today') }}"
+    data-message-yesterday="{{ __('wirechat::chat.message_groups.yesterday') }}"
     style="contain: layout paint"
 >
 
@@ -307,15 +336,6 @@
     @if ($loadedMessages)
         {{-- @dd($loadedMessages) --}}
         @foreach ($loadedMessages as $date => $messageGroup)
-
-            {{-- Date  --}}
-            <div
-                wire:key="group-{{ md5($date) }}"
-                dusk="message-date-separator"
-                class="sticky top-2 z-50 mx-auto mb-2 flex h-6 w-24 py-3 items-center justify-center rounded-full border border-zinc-200/70 bg-white/85 px-2.5 text-center text-[11px] font-medium leading-none text-zinc-600 shadow-xs backdrop-blur dark:border-zinc-700/70 dark:bg-zinc-800/85 dark:text-zinc-300"
-            >
-                {{ $date }}
-            </div>
 
             @foreach ($messageGroup as $key => $message)
                 {{-- @dd($message) --}}
@@ -346,6 +366,16 @@
                     // Get the next message
                     $nextMessage = $key < $messageGroup->count() - 1 ? $messageGroup->get($key + 1) : null;
                 @endphp
+                <div
+                    wire:key="date-{{ $message->id }}"
+                    dusk="message-date-separator"
+                    data-wirechat-local-date-separator
+                    data-wirechat-local-date="{{ $message->created_at?->toIso8601String() }}"
+                    style="display: {{ $key === 0 ? 'flex' : 'none' }}"
+                    class="sticky top-2 z-50 mx-auto mb-2 flex h-6 w-24 py-3 items-center justify-center rounded-full border border-zinc-200/70 bg-white/85 px-2.5 text-center text-[11px] font-medium leading-none text-zinc-600 shadow-xs backdrop-blur dark:border-zinc-700/70 dark:bg-zinc-800/85 dark:text-zinc-300"
+                >
+                    {{ $date }}
+                </div>
                 <div
                     class="flex gap-2"
                     data-message-id="{{ $message->id }}"
