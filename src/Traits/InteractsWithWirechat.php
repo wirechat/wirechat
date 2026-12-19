@@ -389,7 +389,7 @@ trait InteractsWithWirechat
         if (! $panelId) {
             try {
                 $panelId = Wirechat::getDefaultPanel()?->getId();
-            } catch (\Throwable) {
+            } catch (Throwable) {
                 return;
             }
         }
