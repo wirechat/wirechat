@@ -17,14 +17,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Laravel 11 (light support)
-          - php: 8.4
-            laravel: "11.*"
-            testbench: "9.*"
-            pest: ^3.7.4
-            pest-plugin: ^3.0
-            dependency-version: prefer-stable
-
           # Laravel 12 (medium support)
           - php: 8.4
             laravel: "12.*"
@@ -88,17 +80,6 @@ jobs:
           php-version: ${{ matrix.php }}
           extensions: dom, curl, mbstring, zip, sqlite, bcmath, soap, intl
           coverage: none
-
-      - name: Allow Laravel 11 dependency resolution for compatibility tests
-        if: matrix.laravel == '11.*'
-        run: |
-          composer config --json policy.advisories.ignore '{
-            "laravel/framework": {
-              "constraint": "11.*",
-              "on-audit": false,
-              "reason": "Laravel 11 compatibility tests"
-            }
-          }'
 
       - name: Install dependencies
         run: |
