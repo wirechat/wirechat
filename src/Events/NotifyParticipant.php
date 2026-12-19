@@ -12,8 +12,10 @@ use Illuminate\Queue\SerializesModels;
 use Wirechat\Wirechat\Facades\Wirechat;
 use Wirechat\Wirechat\Helpers\MorphClassResolver;
 use Wirechat\Wirechat\Http\Resources\MessageResource;
+use Wirechat\Wirechat\Models\Conversation;
 use Wirechat\Wirechat\Models\Message;
 use Wirechat\Wirechat\Models\Participant;
+use Wirechat\Wirechat\PanelRegistry;
 use Wirechat\Wirechat\Traits\InteractsWithPanel;
 
 class NotifyParticipant implements ShouldBroadcastNow
@@ -79,10 +81,41 @@ class NotifyParticipant implements ShouldBroadcastNow
 
     public function broadcastWhen(): bool
     {
-        // Check if the message is not older than 60 seconds
-        $isNotExpired = Carbon::parse($this->message->created_at)->gt(Carbon::now()->subMinute());
+        return Carbon::parse($this->message->created_at)->gt(now()->subMinute())
+            && $this->canNotify();
+    }
 
-        return $isNotExpired;
+    public function canNotify(): bool
+    {
+        $panel = $this->getPanel();
+
+        if (! $panel || $panel->getId() !== $this->panel) {
+            return false;
+        }
+
+        $conversation = $this->message->conversation()->first();
+        $recipient = $this->participant instanceof Participant
+            ? $this->participant->participantable()->first()
+            : $this->participant->newQuery()->find($this->participant->getKey());
+
+        if (! $conversation instanceof Conversation || ! $recipient instanceof Model) {
+            return false;
+        }
+
+        $registry = app(PanelRegistry::class);
+        $previousPanel = $registry->getCurrent();
+        $registry->setCurrent($panel->getId());
+
+        try {
+            return method_exists($recipient, 'canAccessWirechatPanel')
+                && method_exists($recipient, 'canAccessConversation')
+                && $recipient->canAccessWirechatPanel($panel)
+                && $recipient->canAccessConversation($conversation);
+        } finally {
+            if ($previousPanel !== null) {
+                $registry->setCurrent($previousPanel->getId());
+            }
+        }
     }
 
     public function broadcastOn(): array

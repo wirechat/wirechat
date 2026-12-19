@@ -83,8 +83,12 @@ class NotifyParticipants implements ShouldQueue
             ->withoutParticipantable($this->auth)
             ->latest('last_active_at') // Prioritize active participants
             ->chunk(50, function ($participants) {
-                foreach ($participants as $key => $participant) {
-                    broadcast(new NotifyParticipant($participant, $this->message, $this->getPanel()->getId()));
+                foreach ($participants as $participant) {
+                    $event = new NotifyParticipant($participant, $this->message, $this->getPanel()->getId());
+
+                    if ($event->canNotify()) {
+                        broadcast($event);
+                    }
                 }
             });
 

@@ -15,6 +15,14 @@ class Permissions extends ModalComponent
     use HasPanel;
     use WithFileUploads;
 
+    private const EDITABLE_PERMISSIONS = [
+        'allow_members_to_send_messages',
+        'allow_members_to_add_others',
+        'allow_members_to_invite_others_via_link',
+        'allow_members_to_edit_group_info',
+        'admins_must_approve_new_members',
+    ];
+
     #[Locked]
     public Conversation $conversation;
 
@@ -60,8 +68,25 @@ class Permissions extends ModalComponent
 
     public function updating($field, $value)
     {
-        // dd($field, $value);
-        $this->group->setAttribute($field, $value)->save();
+        $user = auth()->user();
+        abort_unless($user !== null, 401);
+        abort_unless(in_array($field, self::EDITABLE_PERMISSIONS, true) && is_bool($value), 422);
+
+        $this->conversation->getConnection()->transaction(function () use ($user, $field, $value) {
+            abort_unless($this->conversation->isGroup(), 403, 'This feature is only available for groups');
+            abort_unless($user->belongsToConversation($this->conversation), 403, 'You do not have permission to access this resource');
+
+            $participant = $this->conversation->participants()
+                ->whereParticipantable($user)
+                ->lockForUpdate()
+                ->first();
+
+            abort_unless($participant instanceof Participant && $participant->isOwner(), 403, 'You do not have permission to edit group permissions');
+
+            $this->group = $this->conversation->group()->firstOrFail();
+            $this->group->setAttribute($field, $value)->save();
+        });
+
         $this->dispatch('refreshGroupInvites');
     }
 
