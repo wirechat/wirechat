@@ -1,6 +1,7 @@
 <?php
 
 use Livewire\Livewire;
+use Wirechat\Wirechat\Enums\ParticipantRole;
 use Wirechat\Wirechat\Livewire\Chat\Group\Permissions;
 use Wirechat\Wirechat\Models\Conversation;
 use Workbench\App\Models\User;
@@ -41,6 +42,32 @@ test('it aborts if auth is not owner', function () {
 
     Livewire::actingAs($receiver)->test(Permissions::class, ['conversation' => $conversation])
         ->assertStatus(403, 'You do not have permission to edit group permissions');
+});
+
+test('permission updates require the current group owner', function () {
+    $owner = User::factory()->create();
+    $conversation = $owner->createGroup('Test');
+    $initialValue = $conversation->group->allow_members_to_send_messages;
+
+    $request = Livewire::actingAs($owner)->test(Permissions::class, ['conversation' => $conversation]);
+
+    $conversation->participant($owner)->update(['role' => ParticipantRole::PARTICIPANT]);
+
+    $request->set('allow_members_to_send_messages', ! $initialValue)->assertForbidden();
+
+    expect($conversation->group->refresh()->allow_members_to_send_messages)->toBe($initialValue);
+});
+
+test('rejects non-boolean group permission values', function () {
+    $owner = User::factory()->create();
+    $conversation = $owner->createGroup('Test');
+    $initialValue = $conversation->group->allow_members_to_send_messages;
+
+    Livewire::actingAs($owner)->test(Permissions::class, ['conversation' => $conversation])
+        ->set('allow_members_to_send_messages', 'false')
+        ->assertStatus(422);
+
+    expect($conversation->group->refresh()->allow_members_to_send_messages)->toBe($initialValue);
 });
 
 describe('Presence check', function () {

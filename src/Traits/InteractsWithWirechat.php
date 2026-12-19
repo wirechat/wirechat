@@ -2,12 +2,15 @@
 
 namespace Wirechat\Wirechat\Traits;
 
+use Closure;
+use Illuminate\Database\Connection;
+use Illuminate\Database\Connectors\ConnectionFactory;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\MorphOne;
 use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Http\UploadedFile;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Throwable;
 use Wirechat\Wirechat\Enums\ConversationType;
@@ -84,43 +87,19 @@ trait InteractsWithWirechat
         $peerId = (string) $peer->getKey();
 
         $isSelf = ($authId === $peerId) && ($authType === $peerType);
-        $type = $isSelf ? ConversationType::SELF : ConversationType::PRIVATE;
+        $conversationType = $isSelf ? ConversationType::SELF : ConversationType::PRIVATE;
 
-        $existing = $isSelf
-            ? Wirechat::conversationModelClass()::withoutGlobalScopes()
-                ->where('type', $type)
-                ->whereHas('participants', function ($q) use ($authType, $authId) {
-                    $q->where('participantable_type', $authType)
-                        ->where('participantable_id', $authId);
-                })
-                ->first()
-            : $this->findExistingPrivateConversationForPair(
-                authType: $authType,
-                authId: $authId,
-                peerType: $peerType,
-                peerId: $peerId,
-            );
+        return $this->withConversationPairLock($peer, function (Connection $connection) use ($conversationType, $isSelf, $authType, $authId, $peerType, $peerId, $message) {
+            $existing = $isSelf
+                ? $this->findExistingSelfConversation($authType, $authId, $connection)
+                : $this->findExistingPrivateConversationForPair($authType, $authId, $peerType, $peerId);
 
-        if ($existing) {
-            if (! $isSelf) {
-                $incomingRequest = $existing->pendingMessageRequestFor($this);
-                $sender = $incomingRequest?->sender;
-
-                if ($incomingRequest) {
-                    $existing->acceptMessageRequestFor($this, $this);
-                    $existing->touch();
-                    $this->dispatchMessageRequestRealtimeUpdate($sender, $existing, MessageRequestStatus::ACCEPTED);
-
-                    return $existing->fresh();
-                }
+            if ($existing) {
+                return $isSelf ? $existing : $this->reusePrivateConversation($existing, $connection);
             }
 
-            return $existing;
-        }
-
-        return DB::transaction(function () use ($type, $isSelf, $authType, $authId, $peerType, $peerId, $message) {
             $conversation = Wirechat::conversationModel();
-            $conversation->type = $type;
+            $conversation->type = $conversationType;
             $conversation->save();
 
             // ensure/insert participants (idempotent)
@@ -180,29 +159,13 @@ trait InteractsWithWirechat
             return $this->createConversationWith($peer);
         }
 
-        $existingConversation = $this->findExistingPrivateConversationForPair(
-            authType: $authType,
-            authId: $authId,
-            peerType: $peerType,
-            peerId: $peerId,
-        );
+        return $this->withConversationPairLock($peer, function (Connection $connection) use ($authType, $authId, $peerType, $peerId, $peer) {
+            $existing = $this->findExistingPrivateConversationForPair($authType, $authId, $peerType, $peerId);
 
-        if ($existingConversation) {
-            $incomingRequest = $existingConversation->pendingMessageRequestFor($this);
-            $sender = $incomingRequest?->sender;
-
-            if ($incomingRequest) {
-                $existingConversation->acceptMessageRequestFor($this, $this);
-                $existingConversation->touch();
-                $this->dispatchMessageRequestRealtimeUpdate($sender, $existingConversation, MessageRequestStatus::ACCEPTED);
-
-                return $existingConversation->fresh();
+            if ($existing) {
+                return $this->reusePrivateConversation($existing, $connection);
             }
 
-            return $existingConversation;
-        }
-
-        $conversation = DB::transaction(function () use ($authType, $authId, $peer) {
             $conversation = Wirechat::conversationModel();
             $conversation->type = ConversationType::PRIVATE;
             $conversation->save();
@@ -217,13 +180,149 @@ trait InteractsWithWirechat
             );
 
             $conversation->createMessageRequestFor($peer, $this);
+            $connection->afterCommit(fn () => $this->dispatchMessageRequestRealtimeUpdate($peer, $conversation, MessageRequestStatus::PENDING));
 
             return $conversation;
         });
+    }
 
-        $this->dispatchMessageRequestRealtimeUpdate($peer, $conversation, MessageRequestStatus::PENDING);
+    /**
+     * @param  Closure(Connection): ?Conversation  $operation
+     */
+    private function withConversationPairLock(Model $peer, Closure $operation): ?Conversation
+    {
+        $connection = Wirechat::conversationModel()->getConnection();
+        $driver = $connection->getDriverName();
+        $participants = [
+            json_encode([$this->getMorphClass(), (string) $this->getKey()], JSON_THROW_ON_ERROR) => $this,
+            json_encode([$peer->getMorphClass(), (string) $peer->getKey()], JSON_THROW_ON_ERROR) => $peer,
+        ];
+        ksort($participants, SORT_STRING);
 
-        return $conversation;
+        if ($driver === 'pgsql') {
+            $key = Wirechat::conversationModelTable().":\n".implode("\n", array_keys($participants));
+
+            return $connection->transaction(function () use ($connection, $key, $operation) {
+                $connection->selectFromWriteConnection('select pg_advisory_xact_lock(hashtextextended(?, 0))', [$key]);
+
+                return $operation($connection);
+            }, attempts: 3);
+        }
+
+        if ($driver === 'sqlite') {
+            return $connection->transaction(function () use ($connection, $operation) {
+                // A zero-row update reserves SQLite's write lock before the lookup.
+                $connection->table(Wirechat::conversationModelTable())
+                    ->whereRaw('1 = 0')
+                    ->update(['type' => ConversationType::PRIVATE->value]);
+
+                return $operation($connection);
+            }, attempts: 3);
+        }
+
+        // Both request directions lock the same existing account row.
+        $participant = array_values($participants)[0];
+        $participantConnection = $participant->getConnection();
+
+        return $participantConnection->transaction(function () use ($participant, $participantConnection, $connection, $operation) {
+            $participant->newModelQuery()
+                ->whereKey($participant->getKey())
+                ->lockForUpdate()
+                ->firstOrFail([$participant->getKeyName()]);
+
+            return $participantConnection === $connection
+                ? $operation($connection)
+                : $connection->transaction($operation, attempts: 3);
+        }, attempts: 3);
+    }
+
+    private function reusePrivateConversation(Conversation $conversation, Connection $connection): ?Conversation
+    {
+        $currentRead = $this->needsCurrentConversationRead($connection);
+        $incomingRequest = $currentRead
+            ? $conversation->pendingMessageRequests()->whereRecipient($this)->latest('id')->lockForUpdate()->first()
+            : $conversation->pendingMessageRequestFor($this);
+
+        if (! $incomingRequest) {
+            return $conversation;
+        }
+
+        if ($currentRead) {
+            $conversation->setRelation('messageRequests', $incomingRequest->newCollection([$incomingRequest]));
+        }
+
+        $sender = $incomingRequest->sender;
+        $conversation->acceptMessageRequestFor($this, $this);
+        $conversation->touch();
+        $connection->afterCommit(fn () => $this->dispatchMessageRequestRealtimeUpdate($sender, $conversation, MessageRequestStatus::ACCEPTED));
+
+        return $currentRead
+            ? $conversation->newQueryWithoutScopes()->whereKey($conversation->getKey())->lockForUpdate()->first()
+            : $conversation->fresh();
+    }
+
+    private function needsCurrentConversationRead(Connection $connection): bool
+    {
+        // An outer MySQL transaction may have read before the pair lock was acquired.
+        return $connection->transactionLevel() > 1
+            && in_array($connection->getDriverName(), ['mysql', 'mariadb'], true);
+    }
+
+    /**
+     * @param  Closure(bool): Builder<Conversation>  $lookup
+     */
+    private function firstConversationForPair(Connection $connection, Closure $lookup): ?Conversation
+    {
+        $visible = $lookup(false)->first();
+
+        if (! $this->needsCurrentConversationRead($connection)) {
+            return $visible;
+        }
+
+        if ($visible) {
+            $existing = $lookup(true)->whereKey($visible->getKey())->first();
+
+            if ($existing) {
+                return $existing;
+            }
+        }
+
+        // Discover newly committed rows without taking gap locks on conversations for other pairs.
+        $key = $this->findCommittedConversationKey($connection, $lookup(false));
+
+        return $key === null ? null : $lookup(true)->whereKey($key)->first();
+    }
+
+    /**
+     * @param  Builder<Conversation>  $lookup
+     */
+    private function findCommittedConversationKey(Connection $connection, Builder $lookup): int|string|null
+    {
+        $model = $lookup->getModel();
+        $query = $lookup->select($model->getQualifiedKeyName())->limit(1)->toBase();
+        $reader = app(ConnectionFactory::class)->make($connection->getConfig());
+
+        try {
+            $match = $reader->selectFromWriteConnection($query->toSql(), $query->getBindings())[0] ?? null;
+
+            return $match?->{$model->getKeyName()};
+        } finally {
+            $reader->disconnect();
+        }
+    }
+
+    private function findExistingSelfConversation(string $authType, string $authId, Connection $connection): ?Conversation
+    {
+        return $this->firstConversationForPair($connection, function (bool $currentRead) use ($authType, $authId) {
+            $lock = fn (Builder $query) => $query->when($currentRead, fn (Builder $query) => $query->lockForUpdate());
+
+            return $lock(Wirechat::conversationModelClass()::withoutGlobalScopes())
+                ->where('type', ConversationType::SELF)
+                ->whereHas('participants', function (Builder $query) use ($authType, $authId, $lock) {
+                    $lock($query)->where('participantable_type', $authType)
+                        ->where('participantable_id', $authId);
+                });
+        });
     }
 
     protected function findExistingPrivateConversationForPair(
@@ -232,43 +331,48 @@ trait InteractsWithWirechat
         string $peerType,
         string $peerId
     ): ?Conversation {
-        return Wirechat::conversationModelClass()::withoutGlobalScopes()
-            ->where('type', ConversationType::PRIVATE)
-            ->where(function ($query) use ($authType, $authId, $peerType, $peerId) {
-                $query
-                    ->where(function ($acceptedConversation) use ($authType, $authId, $peerType, $peerId) {
-                        $acceptedConversation
-                            ->whereHas('participants', function ($participantQuery) use ($authType, $authId) {
-                                $participantQuery->where('participantable_type', $authType)
-                                    ->where('participantable_id', $authId);
-                            })
-                            ->whereHas('participants', function ($participantQuery) use ($peerType, $peerId) {
-                                $participantQuery->where('participantable_type', $peerType)
-                                    ->where('participantable_id', $peerId);
-                            });
-                    })
-                    ->orWhereHas('messageRequests', function ($requestQuery) use ($authType, $authId, $peerType, $peerId) {
-                        $requestQuery
-                            ->pending()
-                            ->where(function ($pairQuery) use ($authType, $authId, $peerType, $peerId) {
-                                $pairQuery
-                                    ->where(function ($forward) use ($authType, $authId, $peerType, $peerId) {
-                                        $forward->where('sender_type', $authType)
-                                            ->where('sender_id', $authId)
-                                            ->where('recipient_type', $peerType)
-                                            ->where('recipient_id', $peerId);
-                                    })
-                                    ->orWhere(function ($reverse) use ($authType, $authId, $peerType, $peerId) {
-                                        $reverse->where('sender_type', $peerType)
-                                            ->where('sender_id', $peerId)
-                                            ->where('recipient_type', $authType)
-                                            ->where('recipient_id', $authId);
-                                    });
-                            });
-                    });
-            })
-            ->latest('updated_at')
-            ->first();
+        $connection = Wirechat::conversationModel()->getConnection();
+
+        return $this->firstConversationForPair($connection, function (bool $currentRead) use ($authType, $authId, $peerType, $peerId) {
+            $lock = fn (Builder $query) => $query->when($currentRead, fn (Builder $query) => $query->lockForUpdate());
+
+            return $lock(Wirechat::conversationModelClass()::withoutGlobalScopes())
+                ->where('type', ConversationType::PRIVATE)
+                ->where(function ($query) use ($authType, $authId, $peerType, $peerId, $lock) {
+                    $query
+                        ->where(function ($acceptedConversation) use ($authType, $authId, $peerType, $peerId, $lock) {
+                            $acceptedConversation
+                                ->whereHas('participants', function ($participantQuery) use ($authType, $authId, $lock) {
+                                    $lock($participantQuery)->where('participantable_type', $authType)
+                                        ->where('participantable_id', $authId);
+                                })
+                                ->whereHas('participants', function ($participantQuery) use ($peerType, $peerId, $lock) {
+                                    $lock($participantQuery)->where('participantable_type', $peerType)
+                                        ->where('participantable_id', $peerId);
+                                });
+                        })
+                        ->orWhereHas('messageRequests', function ($requestQuery) use ($authType, $authId, $peerType, $peerId, $lock) {
+                            $lock($requestQuery)
+                                ->pending()
+                                ->where(function ($pairQuery) use ($authType, $authId, $peerType, $peerId) {
+                                    $pairQuery
+                                        ->where(function ($forward) use ($authType, $authId, $peerType, $peerId) {
+                                            $forward->where('sender_type', $authType)
+                                                ->where('sender_id', $authId)
+                                                ->where('recipient_type', $peerType)
+                                                ->where('recipient_id', $peerId);
+                                        })
+                                        ->orWhere(function ($reverse) use ($authType, $authId, $peerType, $peerId) {
+                                            $reverse->where('sender_type', $peerType)
+                                                ->where('sender_id', $peerId)
+                                                ->where('recipient_type', $authType)
+                                                ->where('recipient_id', $authId);
+                                        });
+                                });
+                        });
+                })
+                ->latest('updated_at');
+        });
     }
 
     protected function dispatchMessageRequestRealtimeUpdate(
