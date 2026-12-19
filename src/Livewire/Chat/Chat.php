@@ -4,12 +4,17 @@ namespace Wirechat\Wirechat\Livewire\Chat;
 
 use Composer\InstalledVersions;
 use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Contracts\Cache\LockProvider;
+use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Computed;
 use Livewire\Attributes\Locked;
@@ -17,6 +22,7 @@ use Livewire\Component;
 use Livewire\Features\SupportFileUploads\TemporaryUploadedFile;
 use Livewire\WithFileUploads;
 use Livewire\WithPagination;
+use RuntimeException;
 use Wirechat\Wirechat\Enums\ConversationType;
 use Wirechat\Wirechat\Enums\MessageRequestStatus;
 use Wirechat\Wirechat\Enums\MessageType;
@@ -70,6 +76,9 @@ class Chat extends Component
     public $receiver;
 
     public $body;
+
+    #[Locked]
+    public ?string $sendAttempt = null;
 
     public $loadedMessages;
 
@@ -185,42 +194,37 @@ class Chat extends Component
         }
     }
 
-    // handle incomming broadcasted message event
     public function appendNewMessage($event)
     {
-
-        // before appending message make sure it belong to this conversation
-        if ($event['message']['conversation_id'] == $this->conversation->id) {
-
-            // scroll to bottom
-            $this->dispatch('scroll-bottom');
-
-            $newMessage = Wirechat::messageModelClass()::find($event['message']['id']);
-            // dd($newMessage);
-
-            if (! $newMessage) {
-                return null;
-            }
-
-            // Make sure message does not belong to auth
-
-            if ($newMessage->participant?->isParticipantable(auth()->user())) {
-                return null;
-            }
-
-            // push message
-            $this->pushMessage($newMessage);
-
-            // mark as read
-            $this->conversation->markAsRead();
-
-            // refresh chatlist
-            // dispatch event 'refresh ' to chatlist
-            $this->dispatch('refresh')->to('wirechat.chats');
-
-            // broadcast
-            // $this->selectedConversation->getReceiver()->notify(new MessageRead($this->selectedConversation->id));
+        if (($event['message']['conversation_id'] ?? null) != $this->conversation->id || ! $this->restoreAccessibleConversation()) {
+            return;
         }
+
+        $messageId = $event['message']['id'] ?? null;
+
+        if (! is_int($messageId) && ! is_string($messageId)) {
+            return;
+        }
+
+        if ($this->flattenLoadedMessages()->contains(fn (Message $message) => (string) $message->getKey() === (string) $messageId)) {
+            return;
+        }
+
+        $newMessage = $this->conversation->messages()->find($messageId);
+
+        if (! $newMessage instanceof Message || $newMessage->ownedBy($this->auth)) {
+            return;
+        }
+
+        if ($this->canLoadNewer && $this->anchorId === null) {
+            $this->reloadLoadedWindow();
+        } else {
+            $this->pushMessage($newMessage);
+            $this->dispatch('scroll-bottom');
+        }
+
+        $this->conversation->markAsRead();
+        $this->dispatch('refresh')->to('wirechat.chats');
     }
 
     /**
@@ -419,13 +423,54 @@ class Chat extends Component
             abort_unless($this->canSendMessage(), 403, 'You are not allowed to send messages to this user.');
         }
 
-        // rate limit
+        return $this->sendWithRetryProtection(array_merge($this->media, $this->files));
+    }
+
+    private function sendWithRetryProtection(array $attachments)
+    {
+        // A caller-owned transaction can outlive this request's cache lock.
+        if (Wirechat::messageModel()->getConnection()->transactionLevel() > 0) {
+            return $this->sendNewMessage($attachments);
+        }
+
+        $cache = rescue(static fn () => Cache::store(), report: false);
+        $store = $cache?->getStore();
+
+        if (! $store instanceof LockProvider) {
+            return $this->sendNewMessage($attachments);
+        }
+
+        $key = $this->sendRetryKey($attachments);
+
+        try {
+            $lock = $store->lock($key.':lock', 120);
+            $lock->block(10);
+        } catch (LockTimeoutException) {
+            abort(429, __('wirechat::chat.messages.rate_limit'));
+        } catch (\Throwable) {
+            return $this->sendNewMessage($attachments);
+        }
+
+        try {
+            if (rescue(static fn () => $cache->get($key) === true, false, report: false)) {
+                $this->reloadLoadedWindow();
+                $this->finishSend();
+
+                return;
+            }
+
+            return $this->sendNewMessage($attachments, static fn () => rescue(
+                static fn () => $cache->put($key, true, 600),
+                report: false
+            ));
+        } finally {
+            rescue(static fn () => $lock->release(), report: false);
+        }
+    }
+
+    private function sendNewMessage(array $attachments, ?\Closure $rememberSend = null)
+    {
         $this->rateLimit();
-
-        /* If media is empty then conitnue to validate body , since media can be submited without body */
-        // Combine media and files arrays
-
-        $attachments = array_merge($this->media, $this->files);
 
         // If combined files array is empty, continue to validate body
         if (empty($attachments)) {
@@ -470,114 +515,195 @@ class Chat extends Component
                 return $this->dispatch('wirechat-toast', type: 'warning', message: $th->getMessage());
             }
 
-            // Combine media and files thne perform loop together
-
-            $createdMessages = [];
-            foreach ($attachments as $key => $attachment) {
-
-                /**
-                 * todo: Add url to table
-                 */
-
-                // save attachment to disk
-                $path = $attachment->store(
-                    Wirechat::storage()->attachmentsDirectory(),
-                    Wirechat::storage()->disk()
-                );
-
-                // Determine the reply ID based on conditions
-                $replyId = ($key === 0 && $this->replyMessage) ? $this->replyMessage->id : null;
-
-                // Create the message
-                $message = Wirechat::messageModelClass()::create([
-                    'reply_id' => $replyId,
-                    'conversation_id' => $this->conversation->id,
-                    'participant_id' => $this->authParticipant->getKey(),
-                    'type' => MessageType::ATTACHMENT,
-                    // 'body' => $this->body, // Add body if required
-                ]);
-
-                $mimeType = Attachment::resolveMimeType(
-                    $attachment,
-                    $path,
-                    Wirechat::storage()->disk()
-                );
-
-                // Create and associate the attachment with the message
-                $attachment = $message->attachment()->create([
-                    'file_path' => $path,
-                    'file_name' => basename($path),
-                    'original_name' => $attachment->getClientOriginalName(),
-                    'mime_type' => $mimeType,
-                    'url' => Storage::disk(Wirechat::storage()->disk())->url($path), // Use disk and path
-                    'meta' => AttachmentMeta::fromUploadedFile($attachment, $mimeType)->toArray(),
-                ]);
-
-                // dd($attachment);
-
-                // append message to createdMessages
-                $createdMessages[] = $message;
-
-                // update the conversation model - for sorting in chatlist
-                $this->conversation->updated_at = now();
-                $this->conversation->save();
-
-                // dispatch event 'refresh ' to chatlist
-                $this->dispatch('refresh')->to('wirechat.chats');
-
-                // broadcast message
-                $this->dispatchMessageCreatedEvent($message);
-            }
-
-            // push the message
-            foreach ($createdMessages as $key => $message) {
-                // code...
-
-                $this->pushMessage($message);
-            }
-
-            // scroll to bottom
-            $this->dispatch('scroll-bottom');
         }
 
-        if ($this->body != null) {
+        $this->persistSend($attachments, $rememberSend);
+        $this->finishSend();
+    }
 
-            $createdMessage = Wirechat::messageModelClass()::create([
-                'reply_id' => $this->replyMessage?->id,
-                'conversation_id' => $this->conversation->id,
-                'participant_id' => $this->authParticipant->getKey(),
-                'body' => $this->body,
-                'type' => MessageType::TEXT,
-            ]);
-
-            // push the message
-            $this->pushMessage($createdMessage);
-
-            // update the conversation model - for sorting in chatlist
-
-            $this->conversation->touch();
-
-            // broadcast message
-            $this->dispatchMessageCreatedEvent($createdMessage);
-
-            // dispatch event 'refresh ' to chatlist
-            $this->dispatch('refresh')->to('wirechat.chats');
-        }
-
-        //     dd('hoting');
+    private function finishSend(): void
+    {
+        $this->sendAttempt = (string) Str::uuid();
+        $this->dispatch('refresh')->to('wirechat.chats');
 
         $this->reset('media', 'files', 'body');
-
-        // scroll to bottom
-
         $this->dispatch('scroll-bottom');
-
-        // remove reply just incase it is present
         $this->removeReply();
+    }
 
-        // reset expred conversation deletion
-        // $this->removeExpiredConversationDeletion();
+    /** @param array<mixed> $uploads */
+    private function sendRetryKey(array $uploads): string
+    {
+        $uploadNames = array_map(
+            fn ($upload) => $upload instanceof TemporaryUploadedFile ? $upload->getFilename() : null,
+            $uploads
+        );
 
+        return 'wirechat:send-retry:'.hash('sha256', serialize([
+            $this->sendAttempt ?? $this->getId(),
+            $this->conversation->getKey(),
+            $this->authParticipant->getKey(),
+            $this->replyMessage?->getKey(),
+            $this->body,
+            $uploadNames,
+        ]));
+    }
+
+    /**
+     * @param  array<TemporaryUploadedFile>  $uploads
+     */
+    private function persistSend(array $uploads, ?\Closure $rememberSend): void
+    {
+        $messageModel = Wirechat::messageModelClass();
+        $connection = (new $messageModel)->getConnection();
+        $diskName = Wirechat::storage()->disk();
+        $disk = null;
+        $directory = Wirechat::storage()->attachmentsDirectory();
+        $paths = [];
+        $attachments = [];
+
+        try {
+            // Stage uploads before opening the database transaction.
+            foreach ($uploads as $upload) {
+                $disk ??= Storage::disk($diskName);
+                $extension = $upload->guessExtension();
+                $fileName = Str::random(40).($extension ? '.'.$extension : '');
+                $path = trim($directory.'/'.$fileName, '/');
+                $stream = $upload->readStream();
+
+                if (! is_resource($stream)) {
+                    throw new RuntimeException('Unable to read a chat attachment.');
+                }
+
+                $paths[] = $path;
+
+                try {
+                    if (! $disk->put($path, $stream)) {
+                        throw new RuntimeException('Unable to store a chat attachment.');
+                    }
+                } finally {
+                    if (is_resource($stream)) {
+                        fclose($stream);
+                    }
+                }
+
+                $mimeType = Attachment::resolveMimeType($upload, $path, $diskName);
+                $attachments[] = [
+                    'file_path' => $path,
+                    'file_name' => $fileName,
+                    'original_name' => $upload->getClientOriginalName(),
+                    'mime_type' => $mimeType,
+                    'url' => $disk->url($path),
+                    'meta' => AttachmentMeta::fromUploadedFile($upload, $mimeType)->toArray(),
+                ];
+            }
+
+            $messages = $connection->transaction(function () use ($messageModel, $attachments, $connection, $disk, $rememberSend, &$paths) {
+                $connection->afterCommit(static function () use ($rememberSend, &$paths): void {
+                    $paths = [];
+                    $rememberSend?->__invoke();
+                });
+
+                $messages = [];
+                $attributes = [
+                    'conversation_id' => $this->conversation->id,
+                    'participant_id' => $this->authParticipant->getKey(),
+                ];
+
+                foreach ($attachments as $index => $attachment) {
+                    $message = $messageModel::create($attributes + [
+                        'reply_id' => $index === 0 ? $this->replyMessage?->id : null,
+                        'type' => MessageType::ATTACHMENT,
+                    ]);
+
+                    if (! $message->exists || ! $message->attachment()->create($attachment)->exists) {
+                        throw new RuntimeException('Unable to persist a chat attachment.');
+                    }
+
+                    $messages[] = $message;
+                }
+
+                if ($this->body != null) {
+                    $message = $messageModel::create($attributes + [
+                        'reply_id' => $this->replyMessage?->id,
+                        'body' => $this->body,
+                        'type' => MessageType::TEXT,
+                    ]);
+
+                    if (! $message->exists) {
+                        throw new RuntimeException('Unable to persist a chat message.');
+                    }
+
+                    $messages[] = $message;
+                }
+
+                $this->conversation->touch();
+
+                if ($disk !== null && $connection->transactionLevel() > 1 && (new \ReflectionClass($connection))->hasMethod('afterRollBack')) {
+                    $cleanup = function () use ($disk, &$paths): void {
+                        $this->deleteFailedAttachments($disk, $paths);
+                        $paths = [];
+                    };
+
+                    // Laravel 12 drops rollback callbacks from committed savepoints.
+                    foreach (app('db.transactions')->getPendingTransactions() as $transaction) {
+                        if ($transaction->connection === $connection->getName()) {
+                            $transaction->addCallbackForRollback($cleanup);
+                        }
+                    }
+                }
+
+                return $messages;
+            });
+        } catch (\Throwable $failure) {
+            if ($disk !== null) {
+                $this->deleteFailedAttachments($disk, $paths);
+                $paths = [];
+            }
+
+            throw $failure;
+        }
+
+        $broadcast = function (Message $message) use ($connection): void {
+            if ($connection->transactionLevel() > 0) {
+                $connection->afterCommit(fn () => $this->dispatchMessageCreatedEvent($message));
+            } else {
+                $this->dispatchMessageCreatedEvent($message);
+            }
+        };
+
+        $attachmentCount = count($attachments);
+        $textMessage = $messages[$attachmentCount] ?? null;
+
+        // Attachment hooks run before anything from this send is added to the chat.
+        foreach (array_slice($messages, 0, $attachmentCount) as $message) {
+            $broadcast($message);
+        }
+
+        foreach ($messages as $message) {
+            $this->pushMessage($message);
+        }
+
+        if ($textMessage !== null) {
+            $broadcast($textMessage);
+        }
+    }
+
+    /** @param list<string> $paths */
+    private function deleteFailedAttachments(Filesystem $disk, array $paths): void
+    {
+        foreach ($paths as $path) {
+            try {
+                if (! $disk->delete($path)) {
+                    throw new RuntimeException('The storage disk could not delete the file.');
+                }
+            } catch (\Throwable $failure) {
+                Log::warning('Unable to clean up a failed Wirechat attachment.', [
+                    'path' => $path,
+                    'exception' => $failure,
+                ]);
+            }
+        }
     }
 
     /**
@@ -703,6 +829,37 @@ class Chat extends Component
 
         $flat = $this->flattenLoadedMessages();
         $this->syncCursorsFromFlat($flat);
+        $this->syncCanLoadFlags();
+    }
+
+    private function reloadLoadedWindow(): void
+    {
+        $loaded = $this->flattenLoadedMessages();
+        $oldest = $loaded->first();
+
+        if (! $oldest instanceof Message) {
+            $this->loadMessages();
+
+            return;
+        }
+
+        // Keep the loaded history and catch up one page at a time.
+        $messages = $this->conversation->messages()
+            ->with('participant.participantable', 'parent.participant.participantable', 'attachment')
+            ->where(function (Builder $query) use ($oldest): void {
+                $query->where('created_at', '>', $oldest->created_at)
+                    ->orWhere(function (Builder $query) use ($oldest): void {
+                        $query->where('created_at', $oldest->created_at)
+                            ->where('id', '>=', $oldest->id);
+                    });
+            })
+            ->orderBy('created_at')
+            ->orderBy('id')
+            ->take($loaded->count() + $this->chunk)
+            ->get();
+
+        $this->setLoadedMessagesFromFlat($messages);
+        $this->syncCursorsFromFlat($messages);
         $this->syncCanLoadFlags();
     }
 
@@ -1374,32 +1531,14 @@ class Chat extends Component
         return (bool) $this->auth?->canSendMessageTo($this->receiver);
     }
 
+    public function resyncConversation(): void
+    {
+        $this->refreshConversationContext($this->anchorId === null);
+    }
+
     protected function refreshConversationContext(bool $reloadMessages = false): void
     {
-        if (! $this->conversation) {
-            $this->handleComponentTermination(
-                redirectRoute: $this->panel()->chatsUrl(),
-                events: [
-                    'close-chat',
-                    Chats::class => 'refresh',
-                ]
-            );
-
-            return;
-        }
-
-        $conversationId = $this->conversation->id;
-        $this->conversation = Wirechat::conversationModelClass()::find($conversationId);
-
-        if (! $this->conversation || ! $this->auth->canAccessConversation($this->conversation)) {
-            $this->handleComponentTermination(
-                redirectRoute: $this->panel()->chatsUrl(),
-                events: [
-                    'close-chat',
-                    Chats::class => 'refresh',
-                ]
-            );
-
+        if (! $this->restoreAccessibleConversation()) {
             return;
         }
 
@@ -1407,9 +1546,40 @@ class Chat extends Component
         $this->syncMessageRequestState();
 
         if ($reloadMessages) {
-            $this->totalMessageCount = Wirechat::messageModelClass()::where('conversation_id', $conversationId)->count();
-            $this->loadMessages();
+            $this->totalMessageCount = $this->conversation->messages()->count();
+            $this->reloadLoadedWindow();
+            $this->conversation->markAsRead();
+            $this->dispatch('refresh')->to(Chats::class);
+        } else {
+            $this->syncCanLoadFlags();
         }
+    }
+
+    private function restoreAccessibleConversation(): bool
+    {
+        $this->initializePanel($this->panel);
+
+        $conversation = Wirechat::conversationModelClass()::find($this->conversation?->getKey());
+        $user = $this->auth;
+        $panel = $this->panel();
+
+        if (! $conversation || ! $panel || ! $user || ! $user->canAccessWirechatPanel($panel)
+            || ! $user->canAccessConversation($conversation)) {
+            $this->skipRender();
+            $this->handleComponentTermination(
+                redirectRoute: $panel?->chatsUrl(),
+                events: [
+                    'close-chat',
+                    Chats::class => 'refresh',
+                ]
+            );
+
+            return false;
+        }
+
+        $this->conversation = $conversation;
+
+        return true;
     }
 
     public function acceptMessageRequest(): void

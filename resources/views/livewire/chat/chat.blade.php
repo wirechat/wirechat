@@ -99,13 +99,55 @@ $chatShellStyles = trim(implode(' ', array_filter([
             document.head.appendChild(script);
         }
     },
+    stopRealtimeSync: null,
+    startRealtimeSync() {
+        const connector = window.Echo?.connector;
+        const connection = connector?.pusher?.connection;
+        let timer;
+
+        const schedule = () => {
+            if (document.visibilityState !== 'visible') return;
+
+            clearTimeout(timer);
+            timer = setTimeout(() => this.$wire.resyncConversation(), 250);
+        };
+
+        let stopConnectionListener;
+
+        if (typeof connector?.onConnectionChange === 'function') {
+            stopConnectionListener = connector.onConnectionChange(status => {
+                if (status === 'connected') schedule();
+            });
+        } else if (connection) {
+            connection.bind('connected', schedule);
+            stopConnectionListener = () => connection.unbind('connected', schedule);
+        }
+
+        window.addEventListener('online', schedule);
+        document.addEventListener('visibilitychange', schedule);
+
+        this.stopRealtimeSync = () => {
+            stopConnectionListener?.();
+            window.removeEventListener('online', schedule);
+            document.removeEventListener('visibilitychange', schedule);
+            clearTimeout(timer);
+        };
+    },
+    destroy() {
+        this.stopRealtimeSync?.();
+    },
     get isWidget() {
 
         return $wire.widget == true;
     }
 }"
 
- x-init="setTimeout(() => {
+ x-init="
+    @if($this->panel()->hasBroadcasting())
+        startRealtimeSync();
+    @endif
+
+    setTimeout(() => {
 
         requestAnimationFrame(() => {
             initializing = false;
