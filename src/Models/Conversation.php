@@ -1078,9 +1078,6 @@ class Conversation extends Model
         // Check if the conversation is private or self
         if ($this->isPrivate()) {
 
-            // set variable and default value
-            $deletedByBothParticipants = true;
-
             // Get Participants
             // !use make sure to get new query() otherwise participants won't be retrieved correctly
             $participants = $this->participants()->get();

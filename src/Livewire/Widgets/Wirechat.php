@@ -189,7 +189,6 @@ class Wirechat extends Component
     public function closeChatWidget($data = []): void
     {
         if ($this->activeWirechatWidgetComponent) {
-            $force = $data['force'] ?? false;
             $this->destroyChatWidget($this->activeWirechatWidgetComponent);
             $this->activeWirechatWidgetComponent = null;
             $this->selectedConversationId = null;

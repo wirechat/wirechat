@@ -163,7 +163,7 @@ class Group extends ModalComponent
         $conversation = auth()->user()->createGroup($this->name, $this->description, $this->photo);
 
         // Add participants
-        foreach ($this->selectedMembers as $key => $participant) {
+        foreach ($this->selectedMembers as $participant) {
             // make sure user does not belong to conversation already
             // mostly this is the auth user
             $alreadyExists = $conversation->participants()->where('participantable_id', $participant->id)->where('participantable_type', $participant->getMorphClass())->exists();

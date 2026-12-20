@@ -137,8 +137,9 @@ it('does not persist messages when the configured disk reports a write failure',
     $disk = Storage::fake('attachments');
     $storage = Mockery::mock($disk);
     $storage->shouldReceive('put')->once()->andReturnUsing(function ($path, $contents) use ($disk) {
-        // Also exercise cleanup if the adapter wrote a file before reporting failure.
+        // The adapter may write the file and close the stream before reporting failure.
         $disk->put($path, $contents);
+        fclose($contents);
 
         return false;
     });

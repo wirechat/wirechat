@@ -235,16 +235,7 @@ class Chat extends Component
     {
         abort_unless($this->panel()->hasMessageReplyAction(), 403);
 
-        // descrypt
-
-        $messageId = null;
-        try {
-            $messageId = decrypt($id);
-
-        } catch (\Throwable $th) {
-
-            throw $th;
-        }
+        $messageId = decrypt($id);
 
         $message = Wirechat::messageModelClass()::where('id', $messageId)
             ->where('conversation_id', $this->conversation->id)
@@ -582,7 +573,8 @@ class Chat extends Component
                         throw new RuntimeException('Unable to store a chat attachment.');
                     }
                 } finally {
-                    if (is_resource($stream)) {
+                    // A storage adapter may close the stream after writing it.
+                    if (get_resource_type($stream) === 'stream') {
                         fclose($stream);
                     }
                 }
@@ -714,15 +706,7 @@ class Chat extends Component
     {
         abort_unless($this->panel()->hasDeleteMessageActions(), 403);
 
-        // descrypt
-        $messageId = null;
-        try {
-            $messageId = decrypt($id);
-
-        } catch (\Throwable $th) {
-
-            throw $th;
-        }
+        $messageId = decrypt($id);
 
         $message = Wirechat::messageModelClass()::where('id', $messageId)->firstOrFail();
 
@@ -752,15 +736,7 @@ class Chat extends Component
     {
         abort_unless($this->panel()->hasDeleteMessageActions(), 403);
 
-        // descrypt
-        $messageId = null;
-        try {
-            $messageId = decrypt($id);
-
-        } catch (\Throwable $th) {
-
-            throw $th;
-        }
+        $messageId = decrypt($id);
 
         $message = Wirechat::messageModelClass()::where('id', $messageId)->firstOrFail();
         $authParticipant = $this->conversation->participant($this->auth);
