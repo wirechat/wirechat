@@ -111,6 +111,7 @@
 
 {{-- Display the created time based on different conditions --}}
 <span
+    data-wirechat-timestamp="{{ $message?->created_at?->toIso8601String() }}"
 @class([
     'ml-auto text-[11px]',
     'text-gray-700 dark:text-gray-300' => !$belongsToAuth,

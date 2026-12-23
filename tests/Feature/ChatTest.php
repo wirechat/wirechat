@@ -533,8 +533,19 @@ describe('Presense', function () {
         $olderExpected = Helper::formatChatDate($olderMessage->created_at);
 
         // Run the test
-        Livewire::actingAs($auth)->test(ChatBox::class, ['conversation' => $conversation->id])
-            ->assertSee($todayExpected)        // Assert "1:00 PM"
+        $component = Livewire::actingAs($auth)->test(ChatBox::class, ['conversation' => $conversation->id]);
+        $html = $component->html();
+
+        foreach ([$todayMessage, $yesterdayMessage, $thisWeekMessage, $olderMessage] as $message) {
+            expect($html)->toContain('data-wirechat-timestamp="'.$message->created_at->toIso8601String().'"');
+            expect($html)->toContain('data-wirechat-local-date="'.$message->created_at->toIso8601String().'"');
+        }
+
+        $messageCount = collect($component->instance()->loadedMessages)->flatten(1)->count();
+
+        expect(substr_count($html, 'dusk="message-date-separator"'))->toBe($messageCount);
+
+        $component->assertSee($todayExpected)        // Assert "1:00 PM"
             ->assertSee($yesterdayExpected)    // Assert "Yesterday 3:00 PM"
             ->assertSee($thisWeekExpected)     // Assert "Mon 9:00 AM" (or whatever day it is)
             ->assertSee($olderExpected)        // Assert "08/31/24"
@@ -3047,6 +3058,7 @@ describe('Sending messages ', function () {
                     ->assertDontSeeHtml('dusk="message-attachment-time"');
             } else {
                 expect($component->html())
+                    ->toContain('data-wirechat-timestamp="'.$message->created_at->toIso8601String().'"')
                     ->toMatch('/dusk="message-attachment-time"[^>]*>\s*14:30\s*<\/span>/s');
             }
 

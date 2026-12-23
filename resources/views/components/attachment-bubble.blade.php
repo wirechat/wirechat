@@ -25,6 +25,7 @@
     @unless ($hasCaption)
         <span
             dusk="message-attachment-time"
+            data-wirechat-timestamp="{{ $message?->created_at?->toIso8601String() }}"
             @class([
                 'block px-1.5 my-2 text-right text-[11px] leading-none',
                 'text-white/90' => $belongsToAuth && $hasSolidColorTone,
