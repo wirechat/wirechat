@@ -45,7 +45,6 @@ class Helper
     {
         $messageDate = $timestamp->avoidMutation()->locale(app()->getLocale());
 
-        $groupKey = '';
         if ($messageDate->isToday()) {
             $groupKey = __('wirechat::chat.message_groups.today');
         } elseif ($messageDate->isYesterday()) {

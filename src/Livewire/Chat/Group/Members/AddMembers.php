@@ -72,23 +72,26 @@ class AddMembers extends ModalComponent
     {
         if (blank($this->search)) {
             $this->users = null;
-        } else {
-            $users = collect();
 
-            foreach ($this->groupAddableSearchResultModels() as $model) {
-                $users->push([
-                    'id' => $model->getKey(),
-                    'type' => $model->getMorphClass(),
-                    'wirechat_name' => $model->wirechat_name,
-                    'wirechat_avatar_url' => $model->wirechat_avatar_url,
-                    'wirechat_subtitle' => data_get($model, 'wirechat_subtitle'),
-                    'belongsToConversation' => $model->belongsToConversation($this->conversation),
-                    'isBanned' => (bool) $this->conversation->participant($model, withoutGlobalScopes: true)?->isBannedByAdmin(),
-                ]);
-            }
-
-            $this->users = $users;
+            return;
         }
+
+        $this->users = $this->groupAddableSearchResultModels()
+            ->map($this->formatSearchResult(...))
+            ->values();
+    }
+
+    private function formatSearchResult(Model $model): array
+    {
+        return [
+            'id' => $model->getKey(),
+            'type' => $model->getMorphClass(),
+            'wirechat_name' => $model->wirechat_name,
+            'wirechat_avatar_url' => $model->wirechat_avatar_url,
+            'wirechat_subtitle' => data_get($model, 'wirechat_subtitle'),
+            'belongsToConversation' => $model->belongsToConversation($this->conversation),
+            'isBanned' => (bool) $this->conversation->participant($model, withoutGlobalScopes: true)?->isBannedByAdmin(),
+        ];
     }
 
     public function toggleMember($id, string $class)

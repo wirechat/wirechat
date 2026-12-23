@@ -430,29 +430,26 @@ class WirechatServiceProvider extends ServiceProvider
                 $currentPanel = Facades\Wirechat::currentPanel(); // This gets panel according to route or default
             }
 
-            $colors = [
+            $defaultPalettes = [
                 'primary' => Color::Blue,
                 'light' => Color::Zinc,
                 'gray' => Color::Zinc,
                 'dark' => Color::Zinc,
             ];
 
-            if ($currentPanel) {
-                foreach ($currentPanel->getColors() as $name => $palette) {
-                    if (isset($colors[$name]) && is_array($colors[$name]) && is_array($palette)) {
-                        $colors[$name] = array_replace($colors[$name], $palette);
+            $colors = $currentPanel?->getColors() ?? [];
 
-                        continue;
-                    }
-
-                    $colors[$name] = $palette;
+            foreach ($colors as $name => $palette) {
+                if (isset($defaultPalettes[$name]) && is_array($palette)) {
+                    $colors[$name] = array_replace($defaultPalettes[$name], $palette);
                 }
             }
 
-            $primaryPalette = $colors['primary'] ?? Color::Blue;
-            $grayPalette = $colors['gray'] ?? Color::Zinc;
-            $lightPalette = $colors['light'] ?? $grayPalette;
-            $darkPalette = $colors['dark'] ?? Color::Zinc;
+            $primaryPalette = $colors['primary'] ?? $defaultPalettes['primary'];
+            $grayPalette = $colors['gray'] ?? $defaultPalettes['gray'];
+            $lightFallback = array_key_exists('light', $colors) ? $grayPalette : $defaultPalettes['light'];
+            $lightPalette = $colors['light'] ?? $lightFallback;
+            $darkPalette = $colors['dark'] ?? $defaultPalettes['dark'];
 
             $primary50 = $primaryPalette[50] ?? Color::Blue[50];
             $primary100 = $primaryPalette[100] ?? Color::Blue[100];
@@ -483,7 +480,6 @@ class WirechatServiceProvider extends ServiceProvider
                 $toneLightBackground = 'var(--wc-primary-500)';
                 $toneLightText = '#fff';
                 $toneDarkBackground = 'var(--wc-primary-600)';
-                $toneDarkText = '#fff';
             }
 
             return "<?php echo <<<EOT
