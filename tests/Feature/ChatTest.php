@@ -281,6 +281,28 @@ test('it loads newer messages after jumping to an older window', function () {
         ->and($component->instance()->canLoadOlder)->toBeTrue();
 });
 
+test('the composer enables send on Enter by default', function () {
+    $auth = User::factory()->create();
+    $conversation = $auth->createConversationWith($auth);
+
+    Livewire::actingAs($auth)->test(ChatBox::class, ['conversation' => $conversation->id])
+        ->assertSeeHtml('@keydown.enter.prevent')
+        ->assertSeeHtml('@keyup.enter.prevent');
+});
+
+test('disabling send on Enter leaves line breaks to the textarea and keeps the send button', function () {
+    testPanelProvider()->sendOnEnter(false);
+    $auth = User::factory()->create();
+    $conversation = $auth->createConversationWith($auth);
+
+    Livewire::actingAs($auth)->test(ChatBox::class, ['conversation' => $conversation->id])
+        ->assertSeeHtml('id="chat-input-field"')
+        ->assertDontSeeHtml('@keydown.enter')
+        ->assertDontSeeHtml('@keydown.shift.enter')
+        ->assertDontSeeHtml('@keyup.enter')
+        ->assertSeeHtml('id="sendMessageButton"');
+});
+
 test('it replaces the private composer when replies are unavailable', function () {
     $auth = User::factory()->create();
     $receiver = User::factory()->create();
