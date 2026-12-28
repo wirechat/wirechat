@@ -286,12 +286,13 @@ test('the composer enables send on Enter by default', function () {
     $conversation = $auth->createConversationWith($auth);
 
     Livewire::actingAs($auth)->test(ChatBox::class, ['conversation' => $conversation->id])
+        ->assertSeeHtml('@keydown.shift.enter.prevent')
         ->assertSeeHtml('@keydown.enter.prevent')
         ->assertSeeHtml('@keyup.enter.prevent');
 });
 
-test('disabling send on Enter leaves line breaks to the textarea and keeps the send button', function () {
-    testPanelProvider()->sendOnEnter(false);
+test('enabling lineBreakOnEnter leaves line breaks to the textarea and keeps the send button', function () {
+    testPanelProvider()->lineBreakOnEnter();
     $auth = User::factory()->create();
     $conversation = $auth->createConversationWith($auth);
 

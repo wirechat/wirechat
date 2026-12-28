@@ -10,7 +10,7 @@ trait HasMessageActions
 
     protected bool|Closure $messageReplyAction = true;
 
-    protected bool|Closure $sendOnEnter = true;
+    protected bool|Closure $lineBreakOnEnter = false;
 
     public function deleteMessageActions(bool|Closure $condition = true): static
     {
@@ -27,11 +27,11 @@ trait HasMessageActions
     }
 
     /**
-     * Pass false to let Enter insert a line break and send with the button.
+     * Let Enter insert a line break and send with the button.
      */
-    public function sendOnEnter(bool|Closure $condition = true): static
+    public function lineBreakOnEnter(bool|Closure $condition = true): static
     {
-        $this->sendOnEnter = $condition;
+        $this->lineBreakOnEnter = $condition;
 
         return $this;
     }
@@ -46,8 +46,8 @@ trait HasMessageActions
         return (bool) $this->evaluate($this->messageReplyAction);
     }
 
-    public function shouldSendOnEnter(): bool
+    public function shouldInsertLineBreakOnEnter(): bool
     {
-        return (bool) $this->evaluate($this->sendOnEnter);
+        return (bool) $this->evaluate($this->lineBreakOnEnter);
     }
 }
